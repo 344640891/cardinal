@@ -6,6 +6,7 @@ import type { SearchResultItem } from '../types/search';
 import { startNativeFileDrag } from '../utils/drag';
 import { splitPath } from '../utils/path';
 import { hasModifierKey } from '../utils/keyboard';
+import { revealResultPath } from '../utils/revealResultPath';
 
 type FileRowProps = {
   item: SearchResultItem;
@@ -115,9 +116,7 @@ export const FileRow = memo(function FileRow({
   const handlePathDoubleClick = (e: ReactMouseEvent<HTMLSpanElement>) => {
     e.preventDefault();
     e.stopPropagation();
-    if (directoryPath && onOpen) {
-      onOpen(directoryPath);
-    }
+    revealResultPath(path);
   };
 
   const handleDragStart = useCallback(

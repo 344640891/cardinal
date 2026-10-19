@@ -6,9 +6,9 @@ import {
   subscribeQuickLookKeydown,
   type QuickLookKeydownPayload,
 } from '../runtime/tauriEventRuntime';
-import { hasModifierKey } from '../utils/keyboard';
+import { hasModifierKey, isComposingKeyboardEvent } from '../utils/keyboard';
 import { openResultPath } from '../utils/openResultPath';
-import { splitPath } from '../utils/path';
+import { revealResultPath } from '../utils/revealResultPath';
 import { useStableEvent } from './useStableEvent';
 
 type MoveSelectionOptions = {
@@ -60,6 +60,22 @@ export function useAppHotkeys({
 
   const handleMetaShortcut = useStableEvent((event: KeyboardEvent, currentTab: StatusTabKey) => {
     const key = event.key.toLowerCase();
+    const target = event.target;
+    // Select explicitly because the native Edit/Select All menu item was removed.
+    if (
+      key === 'a' &&
+      !event.altKey &&
+      !event.ctrlKey &&
+      !event.shiftKey &&
+      !isComposingKeyboardEvent(event) &&
+      (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement) &&
+      target.selectionStart !== null
+    ) {
+      event.preventDefault();
+      target.select();
+      return true;
+    }
+
     if (key === 'f') {
       event.preventDefault();
       focusAndSelectSearchInput();
@@ -72,10 +88,7 @@ export function useAppHotkeys({
       const currentSelectedPaths = getSelectedPaths();
       if (currentSelectedPaths.length > 0) {
         event.preventDefault();
-        currentSelectedPaths.forEach((path) => {
-          const directoryPath = splitPath(path).directory || path;
-          openResultPath(directoryPath);
-        });
+        currentSelectedPaths.forEach((path) => revealResultPath(path));
         return true;
       }
     }

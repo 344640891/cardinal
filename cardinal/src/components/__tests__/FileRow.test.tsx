@@ -1,7 +1,12 @@
 import React from 'react';
-import { describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { render, fireEvent } from '@testing-library/react';
+import { invoke } from '@tauri-apps/api/core';
 import { FileRow } from '../FileRow';
+
+vi.mock('@tauri-apps/api/core', () => ({
+  invoke: vi.fn().mockResolvedValue(undefined),
+}));
 
 const baseItem = {
   path: '/tmp/example.txt',
@@ -15,6 +20,10 @@ const renderRow = (props?: Partial<React.ComponentProps<typeof FileRow>>) => {
 };
 
 describe('FileRow selection interactions', () => {
+  beforeEach(() => {
+    vi.mocked(invoke).mockClear();
+  });
+
   it('does not send redundant selection updates for a plain click on an already-selected row', () => {
     const onSelect = vi.fn();
     const { getByTitle } = renderRow({ onSelect });
@@ -78,15 +87,32 @@ describe('FileRow selection interactions', () => {
     });
   });
 
-  it('opens the parent directory when the path cell is double-clicked', () => {
+  it.each([
+    { kind: 'file', path: '/tmp/example.txt', type: 0 },
+    { kind: 'folder', path: '/tmp/example folder', type: 1 },
+  ])('reveals the target $kind when the path cell is double-clicked', ({ path, type }) => {
     const onOpen = vi.fn();
-    const { container } = renderRow({ onOpen });
+    const { container } = renderRow({
+      onOpen,
+      item: { ...baseItem, path, metadata: { ...baseItem.metadata, type } },
+    });
     const pathCell = container.querySelector('.path-text');
 
     expect(pathCell).not.toBeNull();
     fireEvent.doubleClick(pathCell as HTMLElement);
 
-    expect(onOpen).toHaveBeenCalledWith('/tmp');
+    expect(invoke).toHaveBeenCalledExactlyOnceWith('open_in_finder', { path });
+    expect(onOpen).not.toHaveBeenCalled();
+  });
+
+  it('still opens the target when its filename is double-clicked', () => {
+    const onOpen = vi.fn();
+    const { container } = renderRow({ onOpen });
+
+    fireEvent.doubleClick(container.querySelector('.filename-text') as HTMLElement);
+
+    expect(onOpen).toHaveBeenCalledExactlyOnceWith(baseItem.path);
+    expect(invoke).not.toHaveBeenCalled();
   });
 
   it('does not fire when a pending click turns into a drag gesture', () => {

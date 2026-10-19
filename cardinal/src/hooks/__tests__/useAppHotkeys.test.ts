@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { invoke } from '@tauri-apps/api/core';
 import { subscribeQuickLookKeydown } from '../../runtime/tauriEventRuntime';
 import { openResultPath } from '../../utils/openResultPath';
+import { revealResultPath } from '../../utils/revealResultPath';
 import { useAppHotkeys } from '../useAppHotkeys';
 
 vi.mock('@tauri-apps/api/core', () => ({
@@ -17,9 +18,14 @@ vi.mock('../../utils/openResultPath', () => ({
   openResultPath: vi.fn(),
 }));
 
+vi.mock('../../utils/revealResultPath', () => ({
+  revealResultPath: vi.fn(),
+}));
+
 const mockedSubscribeQuickLookKeydown = vi.mocked(subscribeQuickLookKeydown);
 const mockedInvoke = vi.mocked(invoke);
 const mockedOpenResultPath = vi.mocked(openResultPath);
+const mockedRevealResultPath = vi.mocked(revealResultPath);
 
 type HookProps = {
   activeTab: 'files' | 'events';
@@ -104,8 +110,10 @@ describe('useAppHotkeys', () => {
     act(() => {
       window.dispatchEvent(revealEvent);
     });
-    expect(mockedOpenResultPath).toHaveBeenCalledWith('/tmp');
-    expect(mockedOpenResultPath).toHaveBeenCalledTimes(2);
+    expect(mockedRevealResultPath).toHaveBeenCalledWith('/tmp/a');
+    expect(mockedRevealResultPath).toHaveBeenCalledWith('/tmp/b');
+    expect(mockedRevealResultPath).toHaveBeenCalledTimes(2);
+    expect(mockedOpenResultPath).not.toHaveBeenCalled();
 
     const copyEvent = new KeyboardEvent('keydown', {
       key: 'c',
@@ -165,7 +173,8 @@ describe('useAppHotkeys', () => {
     });
 
     expect(getSelectedPaths).toHaveBeenCalledTimes(1);
-    expect(mockedOpenResultPath).toHaveBeenCalledWith('/tmp/hydrated');
+    expect(mockedRevealResultPath).toHaveBeenCalledWith('/tmp/hydrated/file.txt');
+    expect(mockedOpenResultPath).not.toHaveBeenCalled();
     expect(revealEvent.defaultPrevented).toBe(true);
   });
 
@@ -201,9 +210,71 @@ describe('useAppHotkeys', () => {
       input.dispatchEvent(revealEvent);
     });
 
-    expect(mockedOpenResultPath).toHaveBeenCalledTimes(2);
-    expect(mockedOpenResultPath).toHaveBeenCalledWith('/tmp');
+    expect(mockedRevealResultPath).toHaveBeenCalledTimes(2);
+    expect(mockedRevealResultPath).toHaveBeenCalledWith('/tmp/a');
+    expect(mockedRevealResultPath).toHaveBeenCalledWith('/tmp/b');
+    expect(mockedOpenResultPath).not.toHaveBeenCalled();
     expect(revealEvent.defaultPrevented).toBe(true);
+    input.remove();
+  });
+
+  it.each(['input', 'textarea'] as const)(
+    'selects all text in a focused %s with Command+A',
+    (tagName) => {
+      renderHotkeys();
+      const input = document.createElement(tagName);
+      input.value = 'Cardinal 搜索文本';
+      document.body.appendChild(input);
+      input.focus();
+      input.setSelectionRange(2, 4);
+
+      const selectAllEvent = new KeyboardEvent('keydown', {
+        key: 'a',
+        metaKey: true,
+        cancelable: true,
+        bubbles: true,
+      });
+      act(() => {
+        input.dispatchEvent(selectAllEvent);
+      });
+
+      expect(input.selectionStart).toBe(0);
+      expect(input.selectionEnd).toBe(input.value.length);
+      expect(document.activeElement).toBe(input);
+      expect(selectAllEvent.defaultPrevented).toBe(true);
+      expect(clearSelection).not.toHaveBeenCalled();
+      expect(navigateSelection).not.toHaveBeenCalled();
+      input.remove();
+    },
+  );
+
+  it.each([
+    { metaKey: false },
+    { altKey: true },
+    { ctrlKey: true },
+    { shiftKey: true },
+    { isComposing: true },
+  ])('does not select text for A with modifiers %j', (modifiers) => {
+    renderHotkeys();
+    const input = document.createElement('input');
+    input.value = 'Cardinal';
+    document.body.appendChild(input);
+    input.setSelectionRange(2, 4);
+
+    const event = new KeyboardEvent('keydown', {
+      key: 'a',
+      metaKey: true,
+      cancelable: true,
+      bubbles: true,
+      ...modifiers,
+    });
+    act(() => {
+      input.dispatchEvent(event);
+    });
+
+    expect(input.selectionStart).toBe(2);
+    expect(input.selectionEnd).toBe(4);
+    expect(event.defaultPrevented).toBe(false);
     input.remove();
   });
 
