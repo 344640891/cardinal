@@ -79,22 +79,32 @@ pub fn toggle_window<R: Runtime>(window: &WebviewWindow<R>) -> WindowToggle {
     }
 }
 
-pub fn is_main_window_foreground(app_handle: &AppHandle) -> bool {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum MainWindowState {
+    Hidden,
+    Visible,
+    Foreground,
+}
+
+pub fn main_window_state(app_handle: &AppHandle) -> MainWindowState {
     let Some(window) = app_handle.get_webview_window("main") else {
-        return false;
+        return MainWindowState::Hidden;
     };
 
-    let visible = window.is_visible().unwrap_or(false);
-    let focused = window.is_focused().unwrap_or(false);
-    let minimized = window.is_minimized().unwrap_or(false);
-
-    visible && focused && !minimized
+    if matches!(window.is_visible(), Ok(false)) {
+        MainWindowState::Hidden
+    } else if window.is_focused().unwrap_or(false) && !window.is_minimized().unwrap_or(false) {
+        MainWindowState::Foreground
+    } else {
+        MainWindowState::Visible
+    }
 }
 
 pub fn activate_main_window_impl(app: &AppHandle) {
     let app_for_activation = app.clone();
     if let Err(error) = app.run_on_main_thread(move || {
-        if let Err(error) = app_for_activation.set_activation_policy(tauri::ActivationPolicy::Regular)
+        if let Err(error) =
+            app_for_activation.set_activation_policy(tauri::ActivationPolicy::Regular)
         {
             error!(?error, "Failed to restore regular activation policy");
         }
@@ -104,6 +114,9 @@ pub fn activate_main_window_impl(app: &AppHandle) {
         unhide_application();
         if let Some(window) = app_for_activation.get_webview_window("main") {
             activate_window(&window);
+            if let Some(state) = app_for_activation.try_state::<SearchState>() {
+                let _ = state.update_window_state_tx.try_send(());
+            }
         } else {
             warn!("Activate requested but main window is unavailable");
         }
@@ -113,9 +126,6 @@ pub fn activate_main_window_impl(app: &AppHandle) {
     }
 
     info!("Main window activated via command");
-    if let Some(state) = app.try_state::<SearchState>() {
-        let _ = state.update_window_state_tx.try_send(());
-    }
 }
 
 pub fn restore_tray_policy(app: &AppHandle) {
@@ -129,7 +139,6 @@ pub fn restore_tray_policy(app: &AppHandle) {
     if let Err(error) = app.set_dock_visibility(false) {
         error!(?error, "Failed to reassert tray Dock visibility");
     }
-
 }
 
 pub fn hide_main_window_impl(app: &AppHandle) {

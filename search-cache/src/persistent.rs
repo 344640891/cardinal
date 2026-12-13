@@ -14,8 +14,12 @@ use typed_num::Num;
 
 const LSF_VERSION: i64 = 6;
 
+// Borrow the live slab and name index when writing; decode into owned values on load.
 #[derive(Serialize, Deserialize)]
-pub struct PersistentStorage {
+pub struct PersistentStorage<
+    Nodes = ThinSlab<SlabNode>,
+    Names = BTreeMap<Box<str>, SortedSlabIndices>,
+> {
     pub version: Num<LSF_VERSION>,
     /// The last event id of the cache.
     pub last_event_id: u64,
@@ -27,8 +31,8 @@ pub struct PersistentStorage {
     pub include_paths: Vec<PathBuf>,
     /// Root index of the slab
     pub slab_root: SlabIndex,
-    pub slab: ThinSlab<SlabNode>,
-    pub name_index: BTreeMap<Box<str>, SortedSlabIndices>,
+    pub slab: Nodes,
+    pub name_index: Names,
     /// The number of rescans emitted before this snapshot.
     pub rescan_count: u64,
 }
@@ -46,19 +50,24 @@ pub fn read_cache_from_file(path: &Path) -> Result<PersistentStorage> {
     Ok(storage)
 }
 
-pub fn write_cache_to_file(path: &Path, storage: &PersistentStorage) -> Result<()> {
+pub fn write_cache_to_file(
+    path: &Path,
+    storage: &PersistentStorage<impl Serialize, impl Serialize>,
+) -> Result<()> {
     let cache_encode_time = Instant::now();
     let _ = fs::create_dir_all(path.parent().unwrap());
     let tmp_path = &path.with_extension(".sctmp");
     {
         let output = File::create(tmp_path).context("Failed to create cache file")?;
-        let mut output = zstd::Encoder::new(output, 6).context("Failed to create zstd encoder")?;
+        // Periodic snapshots run on the search thread. At level 1, four workers
+        // already keep up with serialization on large indexes.
+        let mut output = zstd::Encoder::new(output, 1).context("Failed to create zstd encoder")?;
         output
-            .multithread(available_parallelism().map(|x| x.get() as u32).unwrap_or(4))
+            .multithread(available_parallelism().map_or(4, |n| n.get().min(4) as u32))
             .context("Failed to create parallel zstd encoder")?;
-        let output = output.auto_finish();
-        let mut output = BufWriter::new(output);
-        postcard::to_io(storage, &mut output).context("Failed to encode cache")?;
+        let output =
+            postcard::to_io(storage, BufWriter::new(output)).context("Failed to encode cache")?;
+        output.into_inner().map_err(|e| e.into_error())?.finish()?;
     }
     fs::rename(tmp_path, path).context("Failed to rename cache file")?;
     info!("Cache encode time: {:?}", cache_encode_time.elapsed());

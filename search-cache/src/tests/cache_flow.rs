@@ -84,6 +84,70 @@ fn test_expand_file_nodes_fetch_metadata() {
 }
 
 #[test]
+fn rescanning_a_name_shared_by_two_directories_only_replaces_the_target() {
+    let tmp = TempDir::new("shared_name").unwrap();
+    for dir in ["left", "right"] {
+        fs::create_dir(tmp.path().join(dir)).unwrap();
+        fs::write(tmp.path().join(dir).join("shared.txt"), b"old").unwrap();
+    }
+    // More siblings than matches in the name index, and the target isn't the first match.
+    fs::write(tmp.path().join("right/a"), b"").unwrap();
+    fs::write(tmp.path().join("right/b"), b"").unwrap();
+    let mut cache = SearchCache::walk_fs(tmp.path());
+    let path = tmp.path().join("right/shared.txt");
+    fs::write(&path, b"changed").unwrap();
+    let id = cache.last_event_id() + 1;
+    cache
+        .handle_fs_events(vec![FsEvent {
+            path: path.clone(),
+            id,
+            flag: EventFlag::ItemModified,
+        }])
+        .unwrap();
+
+    let matches = cache
+        .query_files("shared.txt", CancellationToken::noop())
+        .unwrap()
+        .unwrap();
+    assert_eq!(matches.len(), 2);
+    assert!(
+        matches
+            .iter()
+            .any(|node| node.path == tmp.path().join("left/shared.txt"))
+    );
+    assert!(
+        matches
+            .iter()
+            .any(|node| node.path == path && node.metadata.is_some())
+    );
+}
+
+#[test]
+fn snapshot_can_be_retried_without_consuming_the_live_index() {
+    let tmp = TempDir::new("snapshot_retry").unwrap();
+    let file = tmp.path().join("a.bin");
+    fs::write(&file, b"data").unwrap();
+    let cache_path = tmp.path().join("snapshot.zstd");
+    let mut cache = SearchCache::walk_fs(tmp.path());
+    assert!(cache.flush_snapshot_to_file(&file.join("bad")).is_err());
+    cache.flush_snapshot_to_file(&cache_path).unwrap();
+    let mut loaded = SearchCache::try_read_persistent_cache(
+        tmp.path(),
+        &cache_path,
+        &vec![],
+        &vec![],
+        &NEVER_STOPPED,
+    )
+    .unwrap();
+    assert_eq!(loaded.last_event_id(), cache.last_event_id());
+    for index in [&mut cache, &mut loaded] {
+        let matches = index.search("a.bin").unwrap();
+        assert_eq!(matches.len(), 1);
+        assert_eq!(index.node_path(matches[0]).unwrap(), file);
+    }
+}
+
+#[test]
 fn test_persistent_roundtrip() {
     let tmp = TempDir::new("persist_round").unwrap();
     fs::write(tmp.path().join("a.bin"), b"data").unwrap();

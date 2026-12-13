@@ -689,13 +689,23 @@ impl SearchCache {
         );
         // Ensure node of the path parent is existed
         let parent = self.create_node_chain(parent);
-        // Remove node(if exists) and do a full rescan
-        if let Some(&old_node) = self.file_nodes[parent]
-            .children
-            .iter()
-            .find(|&&x| path.file_name() == Some(OsStr::new(self.file_nodes[x].name())))
+        // Search the shorter list: a large directory can receive thousands of new names at once.
+        if let Some(name) = path.file_name().and_then(OsStr::to_str)
+            && let Some(matches) = self.name_index.get(name)
         {
-            self.remove_node(old_node);
+            let children = &self.file_nodes[parent].children;
+            let old_node = if matches.len() < children.len() {
+                matches
+                    .iter()
+                    .find(|&&i| self.file_nodes[i].parent() == Some(parent))
+            } else {
+                children
+                    .iter()
+                    .find(|&&i| self.file_nodes[i].name() == name)
+            };
+            if let Some(&index) = old_node {
+                self.remove_node(index);
+            }
         }
         // For incremental data, we need metadata
         let walk_data = WalkData::new(
@@ -792,10 +802,7 @@ impl SearchCache {
         }
     }
 
-    pub fn flush_snapshot_to_file(&mut self, cache_path: &Path) -> Result<()> {
-        let name_index = self.name_index.as_persistent();
-        let slab = self.file_nodes.take_slab();
-
+    pub fn flush_snapshot_to_file(&self, cache_path: &Path) -> Result<()> {
         let storage = PersistentStorage {
             version: Num,
             last_event_id: self.last_event_id,
@@ -804,44 +811,14 @@ impl SearchCache {
             ignore_paths: self.file_nodes.ignore_paths().clone(),
             include_paths: self.file_nodes.include_paths().clone(),
             slab_root: self.file_nodes.root(),
-            name_index,
-            slab,
+            name_index: &self.name_index,
+            slab: &*self.file_nodes,
         };
-
-        let flush_result =
-            write_cache_to_file(cache_path, &storage).context("Write cache to file failed.");
-
-        let PersistentStorage { slab, .. } = storage;
-        self.file_nodes.put_slab(slab);
-
-        flush_result
+        write_cache_to_file(cache_path, &storage).context("Write cache to file failed.")
     }
 
     pub fn flush_to_file(self, cache_path: &Path) -> Result<()> {
-        let Self {
-            file_nodes,
-            last_event_id,
-            rescan_count,
-            name_index,
-            stop: _,
-        } = self;
-        let (path, ignore_paths, include_paths, slab_root, slab) = file_nodes.into_parts();
-        let name_index = name_index.into_persistent();
-        write_cache_to_file(
-            cache_path,
-            &PersistentStorage {
-                version: Num,
-                path,
-                ignore_paths,
-                include_paths,
-                slab_root,
-                slab,
-                name_index,
-                last_event_id,
-                rescan_count,
-            },
-        )
-        .context("Write cache to file failed.")
+        self.flush_snapshot_to_file(cache_path)
     }
 
     fn update_last_event_id(&mut self, event_id: u64) {

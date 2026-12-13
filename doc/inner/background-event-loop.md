@@ -33,7 +33,7 @@ finish_rx             one-shot final cache handoff during shutdown
 ## Main select loop
 ```text
 finish_rx              -> return the final cache snapshot
-update_window_state_rx -> recompute foreground status
+update_window_state_rx -> recompute visibility and focus, deliver buffered UI events on show
 flush_ticker           -> idle/hide flush checks
 search_rx              -> cache.search_with_options(...)
 node_info_rx           -> cache.expand_file_nodes(...)
@@ -44,9 +44,10 @@ event_watcher          -> apply FSEvents, emit recent activity, advance lifecycl
 ```
 
 ## FSEvents handling
-- `handle_event_watcher_events(...)` increments `processed_events` and emits `status_bar_update`.
+- `handle_event_watcher_events(...)` increments `processed_events` and updates the index regardless of window visibility.
 - `HistoryDone` flips `history_ready` and moves the lifecycle to `Ready`.
 - Only events received after `history_ready` are forwarded to the UI as `fs_events_batch`.
+- While hidden, the worker buffers the last 10,000 recent events (the `useRecentFSEvents` limit). On show it sends the current `status_bar_update` and one pending batch. Visible but unfocused windows keep receiving updates.
 - `SearchCache::handle_fs_events(...)` performs incremental subtree rescans through `scan_path_recursive(...)`.
 - If the cache returns `HandleFSEError::Rescan`, Cardinal increments `rescan_count` and surfaces that in the status bar. It does **not** automatically run a full rebuild today.
 

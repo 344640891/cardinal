@@ -40,14 +40,15 @@ SearchCache
 4. The cache starts with `rescan_count = 0`.
 
 Persistence uses `PersistentStorage` in `persistent.rs`:
-- encoded with `postcard`
-- compressed with `zstd`
+- encoded with `postcard` directly from the borrowed slab and name index
+- compressed with `zstd` level 1, using at most four workers
 - written atomically via `path.with_extension(".sctmp")`
-- currently versioned as `5`
+- currently versioned as `6`
 
 Persisted fields:
 - watch root
 - ignore paths
+- include paths
 - slab root and slab contents
 - name index
 - `last_event_id`

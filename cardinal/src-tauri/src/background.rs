@@ -2,7 +2,7 @@ use crate::{
     commands::{NodeInfoRequest, SearchJob, WatchConfigUpdate},
     lifecycle::{APP_QUIT, AppLifecycleState, load_app_state, update_app_state},
     search_activity,
-    window_controls::is_main_window_foreground,
+    window_controls::{MainWindowState, main_window_state},
 };
 use anyhow::Result;
 use base64::{Engine as _, engine::general_purpose};
@@ -17,6 +17,7 @@ use search_cache::{
 use search_cancel::CancellationToken;
 use serde::Serialize;
 use std::{
+    collections::VecDeque,
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -170,12 +171,8 @@ fn handle_watch_config_update(
     };
 }
 
-struct EventSnapshot {
-    path: PathBuf,
-    event_id: u64,
-    flag: EventFlag,
-    timestamp: i64,
-}
+// Match the history retained by useRecentFSEvents, including across hide/show cycles.
+const MAX_RECENT_EVENTS: usize = 10_000;
 
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
@@ -197,7 +194,7 @@ fn handle_flush_tick(
     }
     let mut flush_search_cache = FlushSearchCache { cache, db_path };
     let flushed = start_flush_checks(
-        || is_main_window_foreground(app_handle),
+        || main_window_state(app_handle) == MainWindowState::Foreground,
         search_activity::search_idles,
         &mut flush_search_cache,
         hide_flush_remaining_ticks,
@@ -213,44 +210,42 @@ fn handle_event_watcher_events(
     events: Vec<FsEvent>,
     history_ready: &mut bool,
     processed_events: &mut usize,
+    pending: Option<&mut VecDeque<RecentEvent>>,
 ) {
     *processed_events += events.len();
 
-    emit_status_bar_update(
-        app_handle,
-        cache.get_total_files(),
-        *processed_events,
-        cache.rescan_count() as usize,
-    );
-
-    let mut snapshots = Vec::with_capacity(events.len());
-    for event in events.iter() {
+    let mut recent = Vec::new();
+    for event in &events {
         if event.flag == EventFlag::HistoryDone {
             *history_ready = true;
             update_app_state(app_handle, AppLifecycleState::Ready);
         } else if *history_ready {
-            snapshots.push(EventSnapshot {
-                path: event.path.clone(),
+            recent.push(RecentEvent {
+                path: event.path.to_string_lossy().into_owned(),
                 event_id: event.id,
-                flag: event.flag,
+                flag_bits: event.flag.bits(),
                 timestamp: unix_timestamp_now(),
             });
         }
     }
 
-    let handle_result = cache.handle_fs_events(events);
-    if let Err(HandleFSEError::Rescan) = handle_result {
+    if let Err(HandleFSEError::Rescan) = cache.handle_fs_events(events) {
         info!("!!!!!!!!!! Rescan triggered !!!!!!!!");
+    }
+
+    recent.sort_unstable_by_key(|event| (event.timestamp, event.event_id));
+    if let Some(pending) = pending {
+        buffer_recent_events(pending, recent);
+    } else {
         emit_status_bar_update(
             app_handle,
             cache.get_total_files(),
             *processed_events,
             cache.rescan_count() as usize,
         );
-    }
-
-    if *history_ready && !snapshots.is_empty() {
-        forward_new_events(app_handle, &snapshots);
+        if !recent.is_empty() {
+            let _ = app_handle.emit("fs_events_batch", recent);
+        }
     }
 }
 
@@ -323,7 +318,8 @@ pub fn run_background_event_loop(
     let mut processed_events = 0usize;
     let mut history_ready = load_app_state() == AppLifecycleState::Ready;
 
-    let mut window_is_foreground = true;
+    let mut window_state = MainWindowState::Foreground;
+    let mut pending_events = VecDeque::new();
     let mut hide_flush_remaining_ticks: u8 = 0;
     // Hide flush is polled on a 10s ticker; idle flush shares the same tick.
     let flush_ticker = crossbeam_channel::tick(Duration::from_secs(10));
@@ -338,13 +334,25 @@ pub fn run_background_event_loop(
             }
             recv(update_window_state_rx) -> _ => {
                 // Recompute foreground state on demand instead of mirroring events.
-                let new_foreground = is_main_window_foreground(app_handle);
-                if window_is_foreground && !new_foreground {
-                    hide_flush_remaining_ticks = 2; // allow 10~20s before running hide flush
-                } else if new_foreground {
+                let next = main_window_state(app_handle);
+                if next == MainWindowState::Foreground {
                     hide_flush_remaining_ticks = 0;
+                } else if window_state == MainWindowState::Foreground {
+                    hide_flush_remaining_ticks = 2; // allow 10~20s before running hide flush
                 }
-                window_is_foreground = new_foreground;
+                if window_state == MainWindowState::Hidden && next != MainWindowState::Hidden {
+                    // Bypass the visible-window rate limit even on a quick hide/show.
+                    let _ = app_handle.emit("status_bar_update", StatusBarUpdate {
+                        scanned_files: cache.get_total_files(),
+                        processed_events,
+                        rescan_errors: cache.rescan_count() as usize,
+                    });
+                    if !pending_events.is_empty() {
+                        let _ = app_handle.emit("fs_events_batch", &pending_events);
+                        pending_events.clear();
+                    }
+                }
+                window_state = next;
             }
             recv(flush_ticker) -> _ => {
                 handle_flush_tick(
@@ -413,6 +421,7 @@ pub fn run_background_event_loop(
                     events,
                     &mut history_ready,
                     &mut processed_events,
+                    (window_state == MainWindowState::Hidden).then_some(&mut pending_events),
                 );
             }
         }
@@ -518,28 +527,13 @@ fn unix_timestamp_now() -> i64 {
         .unwrap_or(0)
 }
 
-fn forward_new_events(app_handle: &AppHandle, snapshots: &[EventSnapshot]) {
-    if snapshots.is_empty() {
-        return;
+fn buffer_recent_events(pending: &mut VecDeque<RecentEvent>, batch: Vec<RecentEvent>) {
+    for event in batch {
+        if pending.len() == MAX_RECENT_EVENTS {
+            pending.pop_front();
+        }
+        pending.push_back(event);
     }
-
-    let mut ordered_events: Vec<&EventSnapshot> = snapshots.iter().collect();
-    ordered_events.sort_unstable_by(|a, b| {
-        a.timestamp
-            .cmp(&b.timestamp)
-            .then_with(|| a.event_id.cmp(&b.event_id))
-    });
-    let new_events: Vec<RecentEvent> = ordered_events
-        .into_iter()
-        .map(|event| RecentEvent {
-            path: event.path.to_string_lossy().into_owned(),
-            flag_bits: event.flag.bits(),
-            event_id: event.event_id,
-            timestamp: event.timestamp,
-        })
-        .collect();
-
-    let _ = app_handle.emit("fs_events_batch", new_events);
 }
 
 struct FlushSearchCache<'cache> {
@@ -620,6 +614,25 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hidden_history_keeps_the_same_tail_as_the_frontend() {
+        let event = |id| RecentEvent {
+            path: String::new(),
+            flag_bits: 0,
+            event_id: id as u64,
+            timestamp: 0,
+        };
+        let mut pending = VecDeque::new();
+        buffer_recent_events(&mut pending, (0..=MAX_RECENT_EVENTS).map(event).collect());
+        buffer_recent_events(&mut pending, vec![event(MAX_RECENT_EVENTS + 1)]);
+        assert!(
+            pending
+                .iter()
+                .map(|e| e.event_id)
+                .eq(2..MAX_RECENT_EVENTS as u64 + 2)
+        );
+    }
 
     #[derive(Default)]
     struct FakeCache {
