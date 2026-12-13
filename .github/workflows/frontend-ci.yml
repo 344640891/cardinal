@@ -17,19 +17,19 @@ env:
 jobs:
   npm:
     name: Frontend build and tests
-    runs-on: macos-14
+    runs-on: macos-15
     defaults:
       run:
         working-directory: cardinal
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
-          node-version: 20
+          node-version: 24
           cache: npm
           cache-dependency-path: cardinal/package-lock.json
 
